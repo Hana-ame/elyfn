@@ -106,3 +106,21 @@ jobs:
           expect "delete square.js" '"success":true' "$(curl -sS -X DELETE \
             -H "Authorization: Bearer ci-admin-key" \
             http://127.0.0.1:3000/manage/ci/square)"
+
+  # 安全变异校验：elyfn 执行任意用户代码，鉴权是唯一边界。
+  # 鉴权测试若退化成「永远绿」，后果是任意代码执行，不只是漏个断言。
+  mutation:
+    name: Mutation / auth invariants
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Install production dependencies
+        run: npm install --omit=dev --no-audit --no-fund
+      - name: Show mutants
+        run: node scripts/security-mutations.mjs --list
+      - name: Every auth invariant must be killed by a test
+        run: node scripts/security-mutations.mjs

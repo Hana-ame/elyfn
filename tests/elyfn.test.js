@@ -18,6 +18,42 @@ function makeFileBlob(content) {
   };
 }
 
+test('safeTokenEqual uses constant-time comparison (timing side-channel guard)', () => {
+  const { safeTokenEqual } = require('../app');
+
+  // --- 正确性：该等的等，该拒的拒 ---
+  assert.equal(safeTokenEqual('s3cret', 's3cret'), true, 'identical tokens must match');
+  assert.equal(safeTokenEqual('s3cret', 's3creT'), false, 'different tokens must not match');
+  // 长度不同必须提前拒绝（不能进入 timingSafeEqual，它会 throw）
+  assert.equal(safeTokenEqual('short', 'much-longer-token'), false);
+  // 空值一律拒绝（不能被当成「都为空所以相等」）
+  assert.equal(safeTokenEqual('', 's3cret'), false);
+  assert.equal(safeTokenEqual('s3cret', ''), false);
+  assert.equal(safeTokenEqual('', ''), false);
+  assert.equal(safeTokenEqual(undefined, 's3cret'), false);
+  assert.equal(safeTokenEqual('s3cret', undefined), false);
+
+  // --- 关键：必须是常量时间实现，不能用 === 短路 ---
+  // 无法在单测里稳定测量纳秒级时间差，所以改为**结构断言**：
+  // 函数体必须实际调用 crypto.timingSafeEqual。
+  // 这一条会抓住「有人图省事把它换成 ===」的回归 ——
+  // 换成 === 后正确性断言仍会全过，只有这条能发现。
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'app.js'), 'utf-8');
+  const fnMatch = src.match(/function safeTokenEqual\([\s\S]*?\n\}/);
+  assert.ok(fnMatch, 'safeTokenEqual implementation must be found in app.js');
+  const body = fnMatch[0];
+  assert.match(
+    body,
+    /crypto\.timingSafeEqual\(/,
+    'safeTokenEqual MUST call crypto.timingSafeEqual — using === reintroduces a timing side-channel that allows byte-by-byte key recovery'
+  );
+  assert.doesNotMatch(
+    body,
+    /===/,
+    'safeTokenEqual must not use === for the comparison itself'
+  );
+});
+
 test('config.parseEnvValue handles quotes, escapes, and inline comments', () => {
   assert.equal(config.parseEnvValue('8   # comment'), '8');
   assert.equal(config.parseEnvValue('pass#123'), 'pass#123');
