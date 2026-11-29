@@ -1,6 +1,6 @@
 {
   "name": "elyfn",
-  "version": "2.2.0",
+  "version": "2.4.2",
   "description": "Lightweight self-hosted JS/TS FaaS server with admin/exec auth, worker env isolation, read-only catalog, concurrency limits, atomic hot-reload, and Termux support",
   "main": "index.js",
   "scripts": {
