@@ -2,9 +2,17 @@
 const fs = require('fs');
 const path = require('path');
 const { createServer } = require('http');
+const config = require('./config');
+
+// 启动前 Fail-Closed 校验：ELYFN_ADMIN_KEY 必须非空、非 change-me-* 占位符且长度 >= 16
+const keyCheck = config.validateAdminKey(config.ADMIN_KEY);
+if (!keyCheck.valid) {
+  console.error(`[FATAL] ${keyCheck.reason}. Refusing to start elyfn.`);
+  process.exit(1);
+}
+
 const { createNodeAdapter } = require('./adapter');
 const app = require('./app');
-const config = require('./config');
 const { cleanupTmpFiles } = require('./utils/cleanupTmp');
 const { waitForWorkers, terminateAllWorkers } = require('./utils/runInWorker');
 
@@ -20,11 +28,8 @@ async function start() {
   const onListening = (endpointLabel) => {
     console.log(`elyfn server listening on ${endpointLabel}`);
     console.log(
-      `Concurrency: exec=${config.MAX_CONCURRENCY}, test=${config.MAX_TEST_CONCURRENCY}, mem=${config.MAX_WORKER_MEM_MB}MB, timeout=${config.EXECUTION_TIMEOUT_MS}ms`
+      `Concurrency: exec=${config.MAX_CONCURRENCY}, async=${config.MAX_ASYNC_CONCURRENCY}, test=${config.MAX_TEST_CONCURRENCY}, mem=${config.MAX_WORKER_MEM_MB}MB, timeout=${config.EXECUTION_TIMEOUT_MS}ms`
     );
-    if (config.ADMIN_KEY === 'change-me-admin-secret') {
-      console.warn('[WARNING] Using default ADMIN_KEY! Set ELYFN_ADMIN_KEY before exposing this service.');
-    }
   };
 
   if (config.SOCKET_PATH) {
@@ -49,20 +54,40 @@ async function start() {
 }
 
 let shuttingDown = false;
+let cleanupStarted = false;
+let cleanupPromise = null;
+
+function runCleanupOnce() {
+  if (!cleanupStarted) {
+    cleanupStarted = true;
+    cleanupPromise = (async () => {
+      await terminateAllWorkers();
+      await cleanupTmpFiles(config.BASE_DIR);
+      if (config.SOCKET_PATH) {
+        try { fs.unlinkSync(config.SOCKET_PATH); } catch { /* ignore */ }
+      }
+    })();
+  }
+  return cleanupPromise;
+}
+
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Received ${signal}, shutting down gracefully...`);
 
+  let exited = false;
+  const finishExit = (code) => {
+    if (exited) return;
+    exited = true;
+    process.exit(code);
+  };
+
   server.close(async () => {
     await waitForWorkers(config.EXECUTION_TIMEOUT_MS + 1000);
-    await terminateAllWorkers();
-    await cleanupTmpFiles(config.BASE_DIR);
-    if (config.SOCKET_PATH) {
-      try { fs.unlinkSync(config.SOCKET_PATH); } catch { /* ignore */ }
-    }
+    await runCleanupOnce();
     console.log('elyfn server stopped cleanly.');
-    process.exit(0);
+    finishExit(0);
   });
 
   // 立即关闭空闲 Keep-Alive 连接（如 Nginx 上游长连接），避免停机一直卡到兜底超时
@@ -70,11 +95,10 @@ async function shutdown(signal) {
     server.closeIdleConnections();
   }
 
-  // 兜底硬超时，防止长连接阻止退出
+  // 兜底硬超时，防止长连接阻止退出（与优雅停机共享单次清理互斥标记）
   setTimeout(async () => {
-    await terminateAllWorkers();
-    await cleanupTmpFiles(config.BASE_DIR);
-    process.exit(1);
+    await runCleanupOnce();
+    finishExit(1);
   }, config.EXECUTION_TIMEOUT_MS + 3000).unref();
 }
 

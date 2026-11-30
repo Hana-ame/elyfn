@@ -2,7 +2,7 @@
 const fs = require('fs').promises;
 const path = require('path');
 const config = require('../config');
-const { isValidFolder, isValidSourceFilename } = require('../utils/validator');
+const { isValidFolder, isValidSourceFilename, assertNoSymlinkWithinBase } = require('../utils/validator');
 
 module.exports = async ({ params, set }) => {
   const { folder, filename } = params;
@@ -12,22 +12,24 @@ module.exports = async ({ params, set }) => {
     return { error: 'Invalid folder or filename (only .js and .ts can be downloaded)' };
   }
 
-  const filePath = path.join(config.BASE_DIR, folder, filename);
+  const folderDir = path.join(config.BASE_DIR, folder);
+  const filePath = path.join(folderDir, filename);
 
   try {
-    const stat = await fs.stat(filePath);
-    if (!stat.isFile()) {
-      set.status = 404;
-      return { error: 'Not found' };
-    }
+    await assertNoSymlinkWithinBase(config.BASE_DIR, folderDir);
+    const { realPath } = await assertNoSymlinkWithinBase(config.BASE_DIR, filePath, { requireFile: true });
 
-    const content = await fs.readFile(filePath, 'utf-8');
+    const content = await fs.readFile(realPath, 'utf-8');
     set.headers['Content-Type'] = filename.endsWith('.ts')
       ? 'application/typescript; charset=utf-8'
       : 'application/javascript; charset=utf-8';
     set.headers['Content-Disposition'] = `attachment; filename="${filename}"`;
     return content;
   } catch (err) {
+    if (err.status === 403) {
+      set.status = 403;
+      return { error: err.message };
+    }
     if (err.code === 'ENOENT') {
       set.status = 404;
       return { error: 'File not found' };

@@ -39,13 +39,16 @@ function toWebRequest(req, limit) {
     method: req.method,
     headers: req.headers,
   };
+  let limiter = null;
   if (hasBody) {
-    const limiter = createByteLimitStream(limit);
+    limiter = createByteLimitStream(limit);
+    // 防止流未被消费或中途销毁时触发未捕获 error 事件导致进程崩溃
+    limiter.on('error', () => {});
     req.pipe(limiter);
     init.body = limiter;
     init.duplex = 'half';
   }
-  return new Request(url, init);
+  return { webReq: new Request(url, init), limiter };
 }
 
 async function writeNodeResponse(webRes, nodeRes) {
@@ -59,8 +62,27 @@ async function writeNodeResponse(webRes, nodeRes) {
 
 function createNodeAdapter(app) {
   return async (nodeReq, nodeRes) => {
+    let limiter = null;
     try {
-      const contentLength = Number(nodeReq.headers['content-length'] || 0);
+      const rawContentLength = nodeReq.headers['content-length'];
+      let contentLength = 0;
+      if (rawContentLength !== undefined) {
+        const trimmed = String(rawContentLength).trim();
+        if (!/^\d+$/.test(trimmed)) {
+          nodeRes.statusCode = 400;
+          nodeRes.setHeader('Content-Type', 'application/json');
+          nodeRes.end(JSON.stringify({ error: 'Invalid Content-Length header' }));
+          return;
+        }
+        contentLength = Number(trimmed);
+        if (!Number.isFinite(contentLength) || contentLength < 0) {
+          nodeRes.statusCode = 400;
+          nodeRes.setHeader('Content-Type', 'application/json');
+          nodeRes.end(JSON.stringify({ error: 'Invalid Content-Length header' }));
+          return;
+        }
+      }
+
       const limit =
         nodeReq.method === 'PUT'
           ? config.MAX_FILE_SIZE + MULTIPART_OVERHEAD_BYTES
@@ -73,10 +95,21 @@ function createNodeAdapter(app) {
         return;
       }
 
-      const webReq = toWebRequest(nodeReq, limit);
-      const webRes = await app.fetch(webReq);
+      const converted = toWebRequest(nodeReq, limit);
+      limiter = converted.limiter;
+      const webRes = await app.fetch(converted.webReq);
       await writeNodeResponse(webRes, nodeRes);
+
+      if (limiter && (!nodeReq.readableEnded || !limiter.writableEnded)) {
+        nodeReq.unpipe(limiter);
+        if (!limiter.destroyed) limiter.destroy();
+        if (!nodeReq.destroyed) nodeReq.destroy();
+      }
     } catch (err) {
+      if (limiter) {
+        nodeReq.unpipe(limiter);
+        if (!limiter.destroyed) limiter.destroy();
+      }
       const isTooLarge =
         err instanceof PayloadTooLargeError ||
         (err && err.cause instanceof PayloadTooLargeError) ||
@@ -87,7 +120,7 @@ function createNodeAdapter(app) {
           nodeRes.setHeader('Content-Type', 'application/json');
           nodeRes.end(JSON.stringify({ error: 'Payload too large' }));
         }
-        nodeReq.destroy();
+        if (!nodeReq.destroyed) nodeReq.destroy();
         return;
       }
       console.error('Unhandled adapter error:', err);

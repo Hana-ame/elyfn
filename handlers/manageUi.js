@@ -87,10 +87,23 @@ const STARTER_TEMPLATES = {
       'const { promisify } = require("node:util");',
       'const execFileAsync = promisify(execFile);',
       WIN_EXEC_CLI_FN,
+      'const ALLOWED_SUBCOMMANDS = {',
+      '  "auth-status": ["auth", "status"],',
+      '  "repo-list": ["repo", "list", "--limit", "10"],',
+      '  "pr-list": ["pr", "list", "--limit", "10"],',
+      '  "issue-list": ["issue", "list", "--limit", "10"],',
+      '};',
       'exports.main = async (input) => {',
+      '  if (input && input.args !== undefined) {',
+      '    return { ok: false, error: "禁止透传任意 args，请使用白名单 command: " + Object.keys(ALLOWED_SUBCOMMANDS).join(", ") };',
+      '  }',
       '  const bin = process.env.GH_CLI_PATH || "gh";',
-      '  const args = Array.isArray(input?.args) && input.args.length ? input.args.map(String) : ["auth", "status"];',
-      '  if (!input?.run) return { ok: true, ready: true, bin, args };',
+      '  const command = String(input?.command || "auth-status");',
+      '  if (!Object.prototype.hasOwnProperty.call(ALLOWED_SUBCOMMANDS, command)) {',
+      '    return { ok: false, error: "不允许的子命令，仅允许: " + Object.keys(ALLOWED_SUBCOMMANDS).join(", ") };',
+      '  }',
+      '  const args = ALLOWED_SUBCOMMANDS[command];',
+      '  if (!input?.run) return { ok: true, ready: true, bin, command, args };',
       '  try {',
       '    const { stdout, stderr } = await execCli(bin, args, { timeout: 30000, maxBuffer: 2 * 1024 * 1024 });',
       '    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };',
@@ -98,7 +111,10 @@ const STARTER_TEMPLATES = {
       '    return { ok: false, error: err.message, hint: "请在宿主机部署 elyfn，设置 GH_CLI_PATH（gh / gh.exe）与 ELYFN_WORKER_ENV_ALLOW=HOME,GH_CONFIG_DIR（Windows 为 USERPROFILE,APPDATA）" };',
       '  }',
       '};',
-      'exports.testCases = [{ input: { run: false }, expected: { ok: true, ready: true, bin: process.env.GH_CLI_PATH || "gh", args: ["auth", "status"] } }];',
+      'exports.testCases = [',
+      '  { input: { run: false }, expected: { ok: true, ready: true, bin: process.env.GH_CLI_PATH || "gh", command: "auth-status", args: ["auth", "status"] } },',
+      '  { input: { args: ["api", "user"] }, expected: { ok: false, error: "禁止透传任意 args，请使用白名单 command: auth-status, repo-list, pr-list, issue-list" } },',
+      '];',
     ].join('\n'),
   },
 };
@@ -154,7 +170,7 @@ function renderManageHtml() {
     <section class="card">
       <div class="row">
         <div style="flex:1;min-width:220px;">
-          <input id="adminKey" type="password" placeholder="输入 ELYFN_ADMIN_KEY（仅存当前会话 sessionStorage）" />
+          <input id="adminKey" type="password" placeholder="输入 ELYFN_ADMIN_KEY（仅存当前页面内存，刷新即清空）" />
         </div>
         <div style="width:200px;">
           <input id="execKey" type="password" placeholder="可选 ELYFN_EXEC_KEY" />
@@ -207,10 +223,11 @@ function renderManageHtml() {
     </div>
   </main>
   <script>
-    const K_ADMIN = 'elyfn_admin_key', K_EXEC = 'elyfn_exec_key';
     const $ = (id) => document.getElementById(id);
-    const adminKey = () => sessionStorage.getItem(K_ADMIN) || '';
-    const execKey = () => sessionStorage.getItem(K_EXEC) || '';
+    let _adminKey = '';
+    let _execKey = '';
+    const adminKey = () => _adminKey;
+    const execKey = () => _execKey;
 
     const TEMPLATES = ${safeTemplatesJson};
 
@@ -251,7 +268,9 @@ function renderManageHtml() {
       $('folderInput').value = folder;
       $('fileInput').value = fname;
       try {
-        const res = await fetch('/' + folder + '/' + fname, { headers: { Authorization: 'Bearer ' + adminKey() } });
+        const res = await fetch('/' + encodeURIComponent(folder) + '/' + encodeURIComponent(fname), {
+          headers: { Authorization: 'Bearer ' + adminKey() },
+        });
         const txt = await res.text();
         if (!res.ok) throw new Error(txt);
         $('codeEditor').value = txt;
@@ -268,13 +287,13 @@ function renderManageHtml() {
     };
 
     $('connectBtn').onclick = () => {
-      sessionStorage.setItem(K_ADMIN, $('adminKey').value.trim());
-      sessionStorage.setItem(K_EXEC, $('execKey').value.trim());
+      _adminKey = $('adminKey').value.trim();
+      _execKey = $('execKey').value.trim();
       refreshList();
     };
     $('logoutBtn').onclick = () => {
-      sessionStorage.removeItem(K_ADMIN);
-      sessionStorage.removeItem(K_EXEC);
+      _adminKey = '';
+      _execKey = '';
       $('adminKey').value = '';
       $('execKey').value = '';
       $('authBadge').textContent = '未连接';
@@ -287,7 +306,7 @@ function renderManageHtml() {
       const fd = new FormData();
       fd.append('file', new Blob([$('codeEditor').value], { type: 'text/plain' }), file);
       showOut('正在上传编译并运行 testCases…');
-      const res = await fetch('/' + folder + '/' + file, {
+      const res = await fetch('/' + encodeURIComponent(folder) + '/' + encodeURIComponent(file), {
         method: 'PUT',
         headers: { Authorization: 'Bearer ' + adminKey() },
         body: fd,
@@ -300,7 +319,7 @@ function renderManageHtml() {
     $('deleteBtn').onclick = async () => {
       const folder = $('folderInput').value.trim();
       const file = $('fileInput').value.trim();
-      const res = await fetch('/manage/' + folder + '/' + file, {
+      const res = await fetch('/manage/' + encodeURIComponent(folder) + '/' + encodeURIComponent(file), {
         method: 'DELETE',
         headers: { Authorization: 'Bearer ' + adminKey() },
       });
@@ -314,7 +333,7 @@ function renderManageHtml() {
       const headers = { 'Content-Type': 'application/json' };
       const k = execKey() || adminKey();
       if (k) headers.Authorization = 'Bearer ' + k;
-      const url = '/' + folder + '/' + fn + ($('asyncCheck').checked ? '?async=1' : '');
+      const url = '/' + encodeURIComponent(folder) + '/' + encodeURIComponent(fn) + ($('asyncCheck').checked ? '?async=1' : '');
       const res = await fetch(url, { method: 'POST', headers, body: $('payloadInput').value || '{}' });
       const data = await res.json().catch(() => ({ status: res.status }));
       showOut(data);
@@ -329,14 +348,10 @@ function renderManageHtml() {
     };
 
     $('jobsBtn').onclick = async () => {
-      const k = execKey() || adminKey();
+      const k = adminKey();
       const res = await fetch('/jobs', { headers: k ? { Authorization: 'Bearer ' + k } : {} });
       showOut(await res.json().catch(() => ({ status: res.status })));
     };
-
-    $('adminKey').value = adminKey();
-    $('execKey').value = execKey();
-    if (adminKey()) refreshList();
   </script>
 </body>
 </html>`;

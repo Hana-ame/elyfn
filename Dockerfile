@@ -2,9 +2,9 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-# 先拷贝依赖清单以充分利用构建缓存
-COPY package.json ./
-RUN npm install --omit=dev && npm cache clean --force
+# 先拷贝依赖清单与锁文件以保证可复现构建并充分利用构建缓存
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
 # 拷贝应用源码
 COPY index.js server.js app.js adapter.js config.js ./

@@ -1,6 +1,10 @@
 # 非 Docker Linux 服务器 systemd 托管配置
+# 安全注意事项：
+#   - elyfn Worker 直接通过原生 require 执行函数（无 VM 沙箱），仅应允许最高权限管理员部署代码。
+#   - 必须在 /opt/elyfn/.env 中设置强随机 ELYFN_ADMIN_KEY（>=16 位且非 change-me-* 占位符），并设置 chmod 600 /opt/elyfn/.env。
+#   - 默认仅监听 127.0.0.1，建议配合 TLS 反向代理暴露，并最小化 ELYFN_WORKER_ENV_ALLOW 白名单。
 # 安装方式：
-#   1. 将项目放到 /opt/elyfn，完成 npm install --omit=dev 并配置好 /opt/elyfn/.env
+#   1. 将项目放到 /opt/elyfn，完成 npm ci --omit=dev 并配置好 /opt/elyfn/.env
 #   2. sudo cp deploy/elyfn.service /etc/systemd/system/elyfn.service
 #   3. sudo systemctl daemon-reload && sudo systemctl enable --now elyfn
 
@@ -18,11 +22,11 @@ ExecStart=/usr/bin/node /opt/elyfn/index.js
 Restart=on-failure
 RestartSec=3
 
-# 进程级资源与权限加固
+# 进程级资源与权限加固（禁止提权、隔离临时目录、只读根文件系统）
 MemoryMax=512M
 CPUQuota=100%
-NoNewPrivileges=true
-PrivateTmp=true
+NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/opt/elyfn/functions
 

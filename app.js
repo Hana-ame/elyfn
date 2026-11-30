@@ -17,9 +17,8 @@ function getBearerToken(request) {
 
 function safeTokenEqual(provided, expected) {
   if (!expected || !provided) return false;
-  const a = Buffer.from(String(provided), 'utf-8');
-  const b = Buffer.from(String(expected), 'utf-8');
-  if (a.length !== b.length) return false;
+  const a = crypto.createHash('sha256').update(String(provided), 'utf-8').digest();
+  const b = crypto.createHash('sha256').update(String(expected), 'utf-8').digest();
   return crypto.timingSafeEqual(a, b);
 }
 
@@ -37,12 +36,17 @@ function serveManageUi({ set }) {
     headers: {
       ...set.headers,
       'content-type': 'text/html; charset=utf-8',
+      'x-frame-options': 'DENY',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'content-security-policy':
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     },
   });
 }
 
 const app = new Elysia()
-  // 1. CORS 预检与读写权限分离拦截器（普通人仅可调用与查看只读目录，仅 Admin 可上传/下载源码/删除）
+  // 1. CORS 预检与读写权限分离拦截器（普通人仅可调用、查看只读目录与按 ID 轮询任务；写/管理/源码读取/任务列表仅限 ADMIN_KEY）
   .onBeforeHandle(({ request, set }) => {
     applyCorsHeaders(set);
     const { pathname } = new URL(request.url);
@@ -62,10 +66,11 @@ const app = new Elysia()
       return;
     }
 
-    // 执行接口（POST）、只读函数目录（GET /catalog）与异步任务轮询（GET /jobs*）：由 EXEC_KEY 保护（未配置则公开；ADMIN_KEY 通用）
+    // 执行接口（POST）、只读函数目录（GET /catalog）与单条异步任务轮询（GET /jobs/:id）：由 EXEC_KEY 保护（未配置则公开；ADMIN_KEY 通用）
+    // 注意：GET /jobs 列表接口仅限 ADMIN_KEY 访问，防止 EXEC_KEY 留空时跨用户列举任务
     if (
       method === 'POST' ||
-      (method === 'GET' && (pathname === '/catalog' || pathname === '/jobs' || pathname.startsWith('/jobs/')))
+      (method === 'GET' && (pathname === '/catalog' || (pathname.startsWith('/jobs/') && pathname.length > '/jobs/'.length)))
     ) {
       if (
         config.EXEC_KEY &&
@@ -78,7 +83,7 @@ const app = new Elysia()
       return;
     }
 
-    // 其余写/管理/源码下载接口一律强制校验 ADMIN_KEY
+    // 其余写/管理/源码下载/任务列表接口一律强制校验 ADMIN_KEY
     if (!config.ADMIN_KEY || !safeTokenEqual(token, config.ADMIN_KEY)) {
       set.status = 403;
       return { error: 'Forbidden: admin key required' };
@@ -108,10 +113,10 @@ const app = new Elysia()
   .get('/admin/', serveManageUi)
   .get('/manage/list', listFunctions)
   .delete('/manage/:folder/:filename', deleteFunction)
-
-  // 4. 只读函数目录与异步任务轮询接口（与 POST 执行权限一致，不暴露源码）
-  .get('/catalog', getCatalog)
   .get('/jobs', listJobStatuses)
+
+  // 4. 只读函数目录与单条异步任务轮询接口（与 POST 执行权限一致，不暴露源码）
+  .get('/catalog', getCatalog)
   .get('/jobs/:id', getJobStatus)
 
   // 5. 核心业务接口

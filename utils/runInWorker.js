@@ -3,9 +3,10 @@ const { Worker } = require('worker_threads');
 const path = require('path');
 const config = require('../config');
 
-// 独立并发池：防止公网 execute 流量打满后饿死管理员 upload 测试
+// 独立并发池：同步执行、异步任务、管理测试三池隔离，避免长耗时异步任务或公网流量锁死其他池
 const pools = {
   execute: { active: 0 },
+  asyncExecute: { active: 0 },
   test: { active: 0 },
 };
 const runningWorkers = new Set();
@@ -52,10 +53,34 @@ function buildWorkerEnv(sourceEnv = process.env, allowList = config.WORKER_ENV_A
   return cleanEnv;
 }
 
+function resolvePoolKey(taskType) {
+  if (taskType === 'test') return 'test';
+  if (taskType === 'asyncExecute') return 'asyncExecute';
+  return 'execute';
+}
+
 function getPoolLimit(taskType) {
-  return taskType === 'test'
-    ? (config.MAX_TEST_CONCURRENCY || 2)
-    : (config.MAX_CONCURRENCY || 8);
+  const poolKey = resolvePoolKey(taskType);
+  if (poolKey === 'test') return config.MAX_TEST_CONCURRENCY || 2;
+  if (poolKey === 'asyncExecute') return config.MAX_ASYNC_CONCURRENCY || 4;
+  return config.MAX_CONCURRENCY || 8;
+}
+
+function safeTerminateWorker(worker, reason) {
+  try {
+    return worker.terminate().catch((err) => {
+      console.warn(
+        `[WARN] Worker terminate failed (${reason}):`,
+        err && err.message ? err.message : err
+      );
+    });
+  } catch (err) {
+    console.warn(
+      `[WARN] Worker terminate threw (${reason}):`,
+      err && err.message ? err.message : err
+    );
+    return Promise.resolve();
+  }
 }
 
 /**
@@ -65,7 +90,8 @@ function getPoolLimit(taskType) {
  * - 退出码为 0 但未返回消息也会立刻失败，避免假性 504 超时
  */
 function runInWorker(filePath, taskType, payload = null, options = {}) {
-  const poolKey = taskType === 'test' ? 'test' : 'execute';
+  const poolKey = resolvePoolKey(options.pool || taskType);
+  const workerTaskType = taskType === 'test' ? 'test' : 'execute';
   const pool = pools[poolKey];
   const limit = getPoolLimit(poolKey);
   const timeoutMs =
@@ -82,11 +108,13 @@ function runInWorker(filePath, taskType, payload = null, options = {}) {
   let worker;
   try {
     worker = new Worker(path.join(__dirname, 'workerExecutor.js'), {
-      workerData: { filePath, taskType, payload },
+      workerData: { filePath, taskType: workerTaskType, payload },
       env: buildWorkerEnv(),
       resourceLimits: {
         maxOldGenerationSizeMb: config.MAX_WORKER_MEM_MB || 64,
         maxYoungGenerationSizeMb: 16,
+        codeRangeSizeMb: 16,
+        stackSizeMb: 4,
       },
     });
   } catch (err) {
@@ -115,22 +143,26 @@ function runInWorker(filePath, taskType, payload = null, options = {}) {
     };
 
     const timer = setTimeout(() => {
-      worker.terminate().catch(() => {});
+      console.warn(`[WARN] Terminating timed-out worker (${poolKey}, ${timeoutMs}ms): ${path.basename(filePath)}`);
+      safeTerminateWorker(worker, 'timeout');
       const err = new Error('Execution timed out (Worker terminated)');
       err.status = 504;
       finish(reject, err);
     }, timeoutMs);
 
     worker.on('message', (msg) => {
-      worker.terminate().catch(() => {});
+      safeTerminateWorker(worker, 'completed');
       if (msg && msg.error) {
-        finish(reject, new Error(msg.error));
+        const err = new Error(msg.error);
+        if (msg.status) err.status = msg.status;
+        finish(reject, err);
       } else {
         finish(resolve, msg);
       }
     });
 
     worker.on('error', (err) => {
+      safeTerminateWorker(worker, 'error');
       finish(reject, err);
     });
 
@@ -148,11 +180,11 @@ function runInWorker(filePath, taskType, payload = null, options = {}) {
 }
 
 function getActiveWorkers(taskType = 'execute') {
-  return (pools[taskType] || pools.execute).active;
+  return pools[resolvePoolKey(taskType)].active;
 }
 
 function hasWorkerSlot(taskType = 'execute') {
-  const poolKey = taskType === 'test' ? 'test' : 'execute';
+  const poolKey = resolvePoolKey(taskType);
   return pools[poolKey].active < getPoolLimit(poolKey);
 }
 
@@ -165,7 +197,7 @@ async function waitForWorkers(timeoutMs = 6000) {
 
 async function terminateAllWorkers() {
   const workers = Array.from(runningWorkers);
-  await Promise.allSettled(workers.map((w) => w.terminate()));
+  await Promise.allSettled(workers.map((w) => safeTerminateWorker(w, 'shutdown')));
 }
 
 module.exports = runInWorker;

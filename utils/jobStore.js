@@ -2,7 +2,29 @@
 const crypto = require('crypto');
 const config = require('../config');
 
+const MAX_JOB_RESULT_BYTES = 512 * 1024;
 const jobs = new Map();
+
+function boundJobResult(result) {
+  if (result === null || result === undefined) return result;
+  let serialized;
+  try {
+    serialized = JSON.stringify(result);
+  } catch {
+    serialized = String(result);
+  }
+  if (typeof serialized !== 'string') return result;
+  const byteLen = Buffer.byteLength(serialized, 'utf-8');
+  if (byteLen <= MAX_JOB_RESULT_BYTES) return result;
+
+  const preview = Buffer.from(serialized, 'utf-8').subarray(0, MAX_JOB_RESULT_BYTES).toString('utf-8');
+  return {
+    truncated: true,
+    maxBytes: MAX_JOB_RESULT_BYTES,
+    originalBytes: byteLen,
+    preview,
+  };
+}
 
 /** Remove only finished jobs whose TTL has elapsed. Safe for read paths (GET /jobs). */
 function pruneExpiredJobs() {
@@ -15,7 +37,10 @@ function pruneExpiredJobs() {
   }
 }
 
-/** Evict oldest finished jobs first (then oldest overall) until size < maxJobs before inserting. */
+// 后台定期清理过期任务，使用 .unref() 避免阻止进程正常退出
+setInterval(pruneExpiredJobs, 60_000).unref();
+
+/** Evict oldest finished jobs only until size < maxJobs before inserting (never evict running jobs). */
 function evictForInsert() {
   pruneExpiredJobs();
   const maxJobs = Math.max(1, config.MAX_JOBS || 200);
@@ -26,11 +51,6 @@ function evictForInsert() {
         jobs.delete(id);
       }
     }
-  }
-  while (jobs.size >= maxJobs) {
-    const oldestKey = jobs.keys().next().value;
-    if (!oldestKey) break;
-    jobs.delete(oldestKey);
   }
 }
 
@@ -57,20 +77,20 @@ function createJob({ folder, name }) {
 
 function completeJob(id, result) {
   const job = jobs.get(id);
-  if (!job) return null;
+  if (!job || job.status !== 'running') return job || null;
   const now = Date.now();
   job.status = 'completed';
   job.updatedAt = now;
   job.finishedAt = now;
   job.durationMs = now - job.startedAt;
-  job.result = result;
+  job.result = boundJobResult(result);
   job.error = null;
   return job;
 }
 
 function failJob(id, err) {
   const job = jobs.get(id);
-  if (!job) return null;
+  if (!job || job.status !== 'running') return job || null;
   const now = Date.now();
   job.status = 'failed';
   job.updatedAt = now;
@@ -108,4 +128,6 @@ module.exports = {
   failJob,
   getJob,
   listJobs,
+  pruneExpiredJobs,
+  MAX_JOB_RESULT_BYTES,
 };

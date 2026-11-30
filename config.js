@@ -83,12 +83,26 @@ function parseBindAddr(raw) {
   return null;
 }
 
+function validateAdminKey(key) {
+  const val = typeof key === 'string' ? key.trim() : '';
+  if (!val) {
+    return { valid: false, reason: 'ELYFN_ADMIN_KEY must be set and non-empty' };
+  }
+  if (/^change-me-/i.test(val)) {
+    return { valid: false, reason: 'ELYFN_ADMIN_KEY must not use a placeholder value (change-me-*)' };
+  }
+  if (val.length < 16) {
+    return { valid: false, reason: 'ELYFN_ADMIN_KEY must be at least 16 characters long' };
+  }
+  return { valid: true };
+}
+
 const _parsedAddr = parseBindAddr(process.env.ELYFN_ADDR || process.env.BIND_ADDR);
 
 module.exports = {
   ROOT_DIR,
   PORT: _parsedAddr?.port || Number(process.env.ELYFN_PORT || process.env.PORT) || 3000,
-  HOST: _parsedAddr?.host || process.env.ELYFN_HOST || process.env.HOST || '0.0.0.0',
+  HOST: _parsedAddr?.host || process.env.ELYFN_HOST || process.env.HOST || '127.0.0.1',
   SOCKET_PATH: (process.env.ELYFN_SOCKET || '').trim(),
   SOCKET_MODE: Number.parseInt(process.env.ELYFN_SOCKET_MODE || '0660', 8) || 0o660,
   AGY_PATH: (process.env.AGY_PATH || '').trim(),
@@ -99,8 +113,9 @@ module.exports = {
   MAX_FILE_SIZE: Number(process.env.ELYFN_MAX_FILE_SIZE) || 2 * 1024 * 1024,
   MAX_BODY_SIZE: Number(process.env.ELYFN_MAX_BODY_SIZE) || 1 * 1024 * 1024,
 
-  // Worker 并发与资源限制（公网执行与管理测试分离，避免公网打满饿死管理员上传）
+  // Worker 并发与资源限制（同步执行、异步任务、管理测试三池分离）
   MAX_CONCURRENCY: Number(process.env.ELYFN_MAX_CONCURRENCY) || 8,
+  MAX_ASYNC_CONCURRENCY: Number(process.env.ELYFN_MAX_ASYNC_CONCURRENCY) || 4,
   MAX_TEST_CONCURRENCY: Number(process.env.ELYFN_MAX_TEST_CONCURRENCY) || 2,
   MAX_WORKER_MEM_MB: Number(process.env.ELYFN_MAX_WORKER_MEM_MB) || 64,
   EXECUTION_TIMEOUT_MS: Number(process.env.ELYFN_TIMEOUT_MS) || 5000,
@@ -111,15 +126,16 @@ module.exports = {
   // 函数存储目录（默认位于项目根目录，而非 process.cwd()）
   BASE_DIR: process.env.ELYFN_BASE_DIR || path.join(ROOT_DIR, 'functions'),
 
-  // 读写权限分离：
-  ADMIN_KEY: process.env.ELYFN_ADMIN_KEY || 'change-me-admin-secret',
-  EXEC_KEY: process.env.ELYFN_EXEC_KEY || '',
+  // 读写权限分离（无默认回退密钥，启动时强制 Fail-Closed 校验）：
+  ADMIN_KEY: (process.env.ELYFN_ADMIN_KEY || '').trim(),
+  EXEC_KEY: (process.env.ELYFN_EXEC_KEY || '').trim(),
 
-  // CORS 配置（默认 * 方便子域名/画布前端通过 Bearer Token 调用；生产可收紧为指定 Origin）
-  CORS_ORIGIN: process.env.ELYFN_CORS_ORIGIN !== undefined ? process.env.ELYFN_CORS_ORIGIN : '*',
+  // CORS 配置（默认禁用跨域，需按需通过 ELYFN_CORS_ORIGIN 显式配置）
+  CORS_ORIGIN: process.env.ELYFN_CORS_ORIGIN !== undefined ? process.env.ELYFN_CORS_ORIGIN : '',
 
   // Worker 环境变量白名单（默认仅透传安全基础变量与 ELYFN_FN_* 前缀变量，隔离宿主密钥）
   WORKER_ENV_ALLOW: parseCsvList(process.env.ELYFN_WORKER_ENV_ALLOW),
 
   parseEnvValue,
+  validateAdminKey,
 };

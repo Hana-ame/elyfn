@@ -2,6 +2,8 @@
 const { spawn } = require('child_process');
 const nodeModule = require('module');
 
+const MAX_ESBUILD_OUTPUT_BYTES = 10 * 1024 * 1024;
+
 function runSystemEsbuildCli(tsCode) {
   return new Promise((resolve, reject) => {
     const bin = process.env.ESBUILD_BINARY_PATH || 'esbuild';
@@ -11,28 +13,49 @@ function runSystemEsbuildCli(tsCode) {
       shell: useShell,
     });
 
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
 
     // 防止子进程提前退出导致 stdin 写入触发未捕获 EPIPE 崩溃主进程
     child.stdin.on('error', () => {});
 
     const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
       child.kill('SIGKILL');
-      reject(new Error('System esbuild CLI timed out'));
+      fail(new Error('System esbuild CLI timed out'));
     }, 10000);
 
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf-8'); });
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf-8'); });
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_ESBUILD_OUTPUT_BYTES) {
+        child.kill('SIGKILL');
+        fail(new Error('System esbuild CLI output exceeded 10MB limit'));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_ESBUILD_OUTPUT_BYTES) {
+        child.kill('SIGKILL');
+        fail(new Error('System esbuild CLI stderr exceeded 10MB limit'));
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
 
     child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
+      fail(err);
     });
 
     child.on('close', (code) => {
@@ -40,8 +63,9 @@ function runSystemEsbuildCli(tsCode) {
       settled = true;
       clearTimeout(timer);
       if (code === 0) {
-        resolve(stdout);
+        resolve(Buffer.concat(stdoutChunks).toString('utf-8'));
       } else {
+        const stderr = Buffer.concat(stderrChunks).toString('utf-8');
         reject(new Error(stderr.trim() || `esbuild CLI exited with code ${code}`));
       }
     });
@@ -58,9 +82,14 @@ function runSystemEsbuildCli(tsCode) {
  * 4. Node.js 内置 module.stripTypeScriptTypes（仅支持可擦除类型 + CommonJS 导出）
  */
 async function compileTs(rawCode, filename = 'function.ts') {
-  // 1. 优先尝试 npm 安装的 esbuild
+  // 1. 优先尝试 npm 安装的 esbuild（仅 MODULE_NOT_FOUND 降级）
+  let esbuild = null;
   try {
-    const esbuild = require('esbuild');
+    esbuild = require('esbuild');
+  } catch (err) {
+    if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+  }
+  if (esbuild) {
     const transformed = await esbuild.transform(rawCode, {
       loader: 'ts',
       format: 'cjs',
@@ -68,21 +97,24 @@ async function compileTs(rawCode, filename = 'function.ts') {
       sourcefile: filename,
     });
     return { code: transformed.code, compiler: 'esbuild' };
-  } catch (err) {
-    if (err.errors && Array.isArray(err.errors)) throw err;
   }
 
-  // 2. 尝试系统 PATH 中的 esbuild 二进制（如 Termux 的 `pkg install esbuild`）
+  // 2. 尝试系统 PATH 中的 esbuild 二进制（仅 ENOENT / EACCES 降级）
   try {
     const code = await runSystemEsbuildCli(rawCode);
     return { code, compiler: 'esbuild-cli' };
   } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    if (!err || (err.code !== 'ENOENT' && err.code !== 'EACCES')) throw err;
   }
 
-  // 3. 尝试纯 WebAssembly 版 esbuild-wasm
+  // 3. 尝试纯 WebAssembly 版 esbuild-wasm（仅 MODULE_NOT_FOUND 降级）
+  let esbuildWasm = null;
   try {
-    const esbuildWasm = require('esbuild-wasm');
+    esbuildWasm = require('esbuild-wasm');
+  } catch (err) {
+    if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+  }
+  if (esbuildWasm) {
     const transformed = await esbuildWasm.transform(rawCode, {
       loader: 'ts',
       format: 'cjs',
@@ -90,8 +122,6 @@ async function compileTs(rawCode, filename = 'function.ts') {
       sourcefile: filename,
     });
     return { code: transformed.code, compiler: 'esbuild-wasm' };
-  } catch (err) {
-    if (err.errors && Array.isArray(err.errors)) throw err;
   }
 
   // 4. 兜底：Node.js 22.18+/24+ 原生类型擦除（不会把 ESM export 转成 CJS）
@@ -111,3 +141,4 @@ async function compileTs(rawCode, filename = 'function.ts') {
 }
 
 module.exports = compileTs;
+module.exports.MAX_ESBUILD_OUTPUT_BYTES = MAX_ESBUILD_OUTPUT_BYTES;

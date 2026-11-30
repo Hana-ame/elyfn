@@ -1,13 +1,138 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const Module = require('node:module');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+// 若离线测试环境未安装 node_modules/elysia，则在测试层注入最小兼容 shim，
+// 以便真实执行 app.js 的鉴权中间件、路由与 adapter.js（生产代码完全不修改）。
+(function ensureElysiaForOfflineTests() {
+  try {
+    require.resolve('elysia');
+    return;
+  } catch {
+    // fallback to minimal in-memory Elysia shim for offline unit tests
+  }
+
+  class MiniElysia {
+    constructor() {
+      this._before = [];
+      this._onError = null;
+      this._routes = [];
+    }
+    onBeforeHandle(fn) {
+      this._before.push(fn);
+      return this;
+    }
+    onError(fn) {
+      this._onError = fn;
+      return this;
+    }
+    _add(method, pattern, handler) {
+      const paramNames = [];
+      const regexSrc =
+        '^' +
+        pattern.replace(/:([a-zA-Z0-9_]+)/g, (_, name) => {
+          paramNames.push(name);
+          return '([^/]+)';
+        }) +
+        '$';
+      this._routes.push({ method, regex: new RegExp(regexSrc), paramNames, handler });
+      return this;
+    }
+    get(p, h) { return this._add('GET', p, h); }
+    post(p, h) { return this._add('POST', p, h); }
+    put(p, h) { return this._add('PUT', p, h); }
+    delete(p, h) { return this._add('DELETE', p, h); }
+
+    _toResponse(out, set) {
+      if (out instanceof Response) return out;
+      const status = typeof set.status === 'number' ? set.status : 200;
+      const headers = { ...set.headers };
+      if (typeof out === 'string') {
+        if (!headers['Content-Type'] && !headers['content-type']) {
+          headers['content-type'] = 'text/plain; charset=utf-8';
+        }
+        return new Response(out, { status, headers });
+      }
+      if (!headers['Content-Type'] && !headers['content-type']) {
+        headers['content-type'] = 'application/json; charset=utf-8';
+      }
+      return new Response(JSON.stringify(out), { status, headers });
+    }
+
+    async fetch(request) {
+      const set = { status: 200, headers: {} };
+      const url = new URL(request.url);
+      const query = Object.fromEntries(url.searchParams.entries());
+      const method = request.method.toUpperCase();
+      try {
+        for (const hook of this._before) {
+          const res = await hook({ request, set, query });
+          if (res !== undefined) return this._toResponse(res, set);
+        }
+
+        const matched = this._routes.find((r) => r.method === method && r.regex.test(url.pathname));
+        if (!matched) {
+          if (this._onError) {
+            const out = await this._onError({ code: 'NOT_FOUND', error: new Error('Not Found'), set });
+            return this._toResponse(out, set);
+          }
+          return new Response(JSON.stringify({ error: 'Not Found' }), { status: 404 });
+        }
+
+        const m = url.pathname.match(matched.regex);
+        const params = {};
+        matched.paramNames.forEach((name, idx) => {
+          params[name] = decodeURIComponent(m[idx + 1]);
+        });
+
+        let body;
+        if (method !== 'GET' && method !== 'HEAD') {
+          const ct = String(request.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const txt = await request.text();
+            body = txt ? JSON.parse(txt) : undefined;
+          } else if (ct.includes('multipart/form-data')) {
+            const fd = await request.formData();
+            body = Object.fromEntries(fd.entries());
+          } else {
+            body = await request.text();
+          }
+        }
+
+        const out = await matched.handler({ params, body, query, request, set });
+        return this._toResponse(out, set);
+      } catch (error) {
+        if (this._onError) {
+          const out = await this._onError({ code: 'UNKNOWN', error, set });
+          return this._toResponse(out, set);
+        }
+        return new Response(JSON.stringify({ error: 'Internal Server Error' }), { status: 500 });
+      }
+    }
+  }
+
+  const fakeElysia = {
+    Elysia: MiniElysia,
+    t: { Object: (o) => o, File: () => ({}) },
+  };
+  const origLoad = Module._load;
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === 'elysia') return fakeElysia;
+    return origLoad.apply(this, arguments);
+  };
+})();
 
 const config = require('../config');
 const runInWorker = require('../utils/runInWorker');
 const { isValidFolder, isValidFuncName, isValidSourceFilename, getBaseName } = require('../utils/validator');
+const { withFunctionLock } = require('../utils/fnLock');
+const { cleanupTmpFiles, INSTANCE_TMP_PREFIX } = require('../utils/cleanupTmp');
 const uploadHandler = require('../handlers/upload');
+const downloadHandler = require('../handlers/download');
 const executeHandler = require('../handlers/execute');
 const { listFunctions, getCatalog, deleteFunction } = require('../handlers/manage');
 
@@ -18,40 +143,63 @@ function makeFileBlob(content) {
   };
 }
 
-test('safeTokenEqual uses constant-time comparison (timing side-channel guard)', () => {
+test('safeTokenEqual uses SHA-256 + constant-time comparison (timing side-channel guard)', () => {
   const { safeTokenEqual } = require('../app');
 
-  // --- 正确性：该等的等，该拒的拒 ---
   assert.equal(safeTokenEqual('s3cret', 's3cret'), true, 'identical tokens must match');
   assert.equal(safeTokenEqual('s3cret', 's3creT'), false, 'different tokens must not match');
-  // 长度不同必须提前拒绝（不能进入 timingSafeEqual，它会 throw）
   assert.equal(safeTokenEqual('short', 'much-longer-token'), false);
-  // 空值一律拒绝（不能被当成「都为空所以相等」）
   assert.equal(safeTokenEqual('', 's3cret'), false);
   assert.equal(safeTokenEqual('s3cret', ''), false);
   assert.equal(safeTokenEqual('', ''), false);
   assert.equal(safeTokenEqual(undefined, 's3cret'), false);
   assert.equal(safeTokenEqual('s3cret', undefined), false);
 
-  // --- 关键：必须是常量时间实现，不能用 === 短路 ---
-  // 无法在单测里稳定测量纳秒级时间差，所以改为**结构断言**：
-  // 函数体必须实际调用 crypto.timingSafeEqual。
-  // 这一条会抓住「有人图省事把它换成 ===」的回归 ——
-  // 换成 === 后正确性断言仍会全过，只有这条能发现。
   const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'app.js'), 'utf-8');
   const fnMatch = src.match(/function safeTokenEqual\([\s\S]*?\n\}/);
   assert.ok(fnMatch, 'safeTokenEqual implementation must be found in app.js');
   const body = fnMatch[0];
+  assert.match(body, /createHash\(['"]sha256['"]\)/, 'safeTokenEqual must hash inputs with SHA-256 to eliminate length side-channel');
   assert.match(
     body,
     /crypto\.timingSafeEqual\(/,
-    'safeTokenEqual MUST call crypto.timingSafeEqual — using === reintroduces a timing side-channel that allows byte-by-byte key recovery'
+    'safeTokenEqual MUST call crypto.timingSafeEqual — using === reintroduces a timing side-channel'
   );
   assert.doesNotMatch(
     body,
     /===/,
     'safeTokenEqual must not use === for the comparison itself'
   );
+});
+
+test('config defaults and server.js fail-closed startup validation for ELYFN_ADMIN_KEY', () => {
+  const envBase = { PATH: process.env.PATH };
+  const checkCfg = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      'const c = require("./config"); console.log(JSON.stringify({ host: c.HOST, adminKey: c.ADMIN_KEY, cors: c.CORS_ORIGIN, asyncConc: c.MAX_ASYNC_CONCURRENCY }));',
+    ],
+    { cwd: path.join(__dirname, '..'), env: envBase, encoding: 'utf-8' }
+  );
+  assert.equal(checkCfg.status, 0, checkCfg.stderr);
+  const defaults = JSON.parse(checkCfg.stdout.trim());
+  assert.equal(defaults.host, '127.0.0.1');
+  assert.equal(defaults.adminKey, '');
+  assert.equal(defaults.cors, '');
+  assert.equal(defaults.asyncConc, 4);
+
+  // server.js must fail closed (exit 1) when ELYFN_ADMIN_KEY is empty, placeholder, or < 16 chars
+  for (const badKey of ['', 'change-me-admin-secret', 'change-me-1234567890', 'too-short-15chr']) {
+    const res = spawnSync(process.execPath, ['server.js'], {
+      cwd: path.join(__dirname, '..'),
+      env: { ...envBase, ELYFN_ADMIN_KEY: badKey },
+      encoding: 'utf-8',
+      timeout: 5000,
+    });
+    assert.equal(res.status, 1, `server.js must exit(1) for invalid key "${badKey}"`);
+    assert.match(res.stderr, /ELYFN_ADMIN_KEY/);
+  }
 });
 
 test('config.parseEnvValue handles quotes, escapes, and inline comments', () => {
@@ -70,6 +218,46 @@ test('validator rejects traversal and invalid identifiers', () => {
   assert.equal(isValidSourceFilename('greet.ts'), true);
   assert.equal(isValidSourceFilename('greet'), false);
   assert.equal(getBaseName('square.js'), 'square');
+});
+
+test('withFunctionLock strictly serializes concurrent tasks on the same key and allows different keys concurrently', async () => {
+  let activeSameKey = 0;
+  let maxOverlapSameKey = 0;
+  const order = [];
+
+  const runTask = (id, delayMs) =>
+    withFunctionLock('demo/same', async () => {
+      activeSameKey += 1;
+      maxOverlapSameKey = Math.max(maxOverlapSameKey, activeSameKey);
+      order.push(`start-${id}`);
+      await new Promise((r) => setTimeout(r, delayMs));
+      order.push(`end-${id}`);
+      activeSameKey -= 1;
+      return id;
+    });
+
+  const results = await Promise.all([runTask(1, 50), runTask(2, 30), runTask(3, 10)]);
+  assert.deepEqual(results, [1, 2, 3]);
+  assert.equal(maxOverlapSameKey, 1, 'tasks on the same key must never overlap');
+  assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2', 'start-3', 'end-3']);
+
+  let activeDiff = 0;
+  let maxOverlapDiff = 0;
+  await Promise.all([
+    withFunctionLock('demo/a', async () => {
+      activeDiff += 1;
+      maxOverlapDiff = Math.max(maxOverlapDiff, activeDiff);
+      await new Promise((r) => setTimeout(r, 40));
+      activeDiff -= 1;
+    }),
+    withFunctionLock('demo/b', async () => {
+      activeDiff += 1;
+      maxOverlapDiff = Math.max(maxOverlapDiff, activeDiff);
+      await new Promise((r) => setTimeout(r, 40));
+      activeDiff -= 1;
+    }),
+  ]);
+  assert.equal(maxOverlapDiff, 2, 'tasks on different keys should run concurrently');
 });
 
 test('runInWorker.buildWorkerEnv isolates host secrets and allows ELYFN_FN_*', () => {
@@ -130,7 +318,6 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
   process.env.ELYFN_FN_TAG = 'allowed-tag';
 
   try {
-    // 1. Upload a valid JS function
     const setUpload = { status: 200 };
     const uploadRes = await uploadHandler({
       params: { folder: 'demo', filename: 'inspect.js' },
@@ -153,7 +340,6 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
     assert.equal(setUpload.status, 201);
     assert.equal(uploadRes.success, true);
 
-    // 2. Read-only catalog returns function metadata without exposing source code
     const setCatalog = { status: 200 };
     const catRes = await getCatalog({ set: setCatalog });
     assert.equal(catRes.success, true);
@@ -161,11 +347,9 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
     assert.deepEqual(catRes.functions, { demo: ['inspect'] });
     assert.equal(catRes.endpoints[0].endpoint, '/demo/inspect');
 
-    // 3. Admin list returns .js files
     const listRes = await listFunctions({ set: { status: 200 } });
     assert.deepEqual(listRes.functions, { demo: ['inspect.js'] });
 
-    // 4. Execute verifies live worker execution + env isolation
     const setExec = { status: 200 };
     const execRes = await executeHandler({
       params: { folder: 'demo', filename: 'inspect' },
@@ -175,7 +359,6 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
     assert.equal(setExec.status, 200);
     assert.deepEqual(execRes, { doubled: 42, hasGhToken: false, fnTag: 'allowed-tag' });
 
-    // 5. Failed testCases during hot-reload must keep previous version intact
     const setBad = { status: 200 };
     const badRes = await uploadHandler({
       params: { folder: 'demo', filename: 'inspect.js' },
@@ -199,7 +382,6 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
     });
     assert.equal(afterRollback.doubled, 10);
 
-    // 6. Timeout enforcement (504) & concurrency limit (429)
     const slowFile = path.join(tmpDir, 'demo', 'slow.js');
     await fs.writeFile(
       slowFile,
@@ -226,10 +408,19 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
     await Promise.all([p1, p2]);
     assert.deepEqual([setP1.status, setP2.status].sort((a, b) => a - b), [200, 429]);
 
-    // 7. Delete cleans up function
     const setDel = { status: 200 };
     const delRes = await deleteFunction({ params: { folder: 'demo', filename: 'inspect' }, set: setDel });
     assert.equal(delRes.success, true);
+
+    await fs.writeFile(path.join(tmpDir, 'demo', 'orphan.ts'), 'export const x = 1;', 'utf-8');
+    const setOrphan = { status: 200 };
+    const orphanRes = await deleteFunction({ params: { folder: 'demo', filename: 'orphan' }, set: setOrphan });
+    assert.equal(setOrphan.status, 200);
+    assert.equal(orphanRes.success, true);
+
+    const setMissing = { status: 200 };
+    await deleteFunction({ params: { folder: 'demo', filename: 'orphan' }, set: setMissing });
+    assert.equal(setMissing.status, 404);
   } finally {
     config.BASE_DIR = prevBaseDir;
     config.EXECUTION_TIMEOUT_MS = prevTimeout;
@@ -242,9 +433,48 @@ test('end-to-end upload, catalog, execute, env isolation, rollback, timeout, con
   }
 });
 
-test('adapter.createByteLimitStream aborts chunked payloads exceeding limit with 413', async () => {
+test('handlers reject symlinks explicitly via lstat and realpath containment', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elyfn-sym-'));
+  const outsideFile = path.join(os.tmpdir(), `elyfn-outside-${Date.now()}.js`);
+  const prevBaseDir = config.BASE_DIR;
+  config.BASE_DIR = tmpDir;
+
+  try {
+    await fs.writeFile(outsideFile, 'exports.main = () => ({ leaked: true });', 'utf-8');
+    await fs.mkdir(path.join(tmpDir, 'sym'), { recursive: true });
+    await fs.symlink(outsideFile, path.join(tmpDir, 'sym', 'evil.js'));
+
+    const setDl = { status: 200, headers: {} };
+    await downloadHandler({ params: { folder: 'sym', filename: 'evil.js' }, set: setDl });
+    assert.equal(setDl.status, 403);
+
+    const setEx = { status: 200 };
+    await executeHandler({ params: { folder: 'sym', filename: 'evil' }, body: {}, set: setEx });
+    assert.equal(setEx.status, 403);
+
+    const setUp = { status: 200 };
+    await uploadHandler({
+      params: { folder: 'sym', filename: 'evil.js' },
+      body: { file: makeFileBlob('exports.main = () => 1; exports.testCases = [{ input: {}, expected: 1 }];') },
+      set: setUp,
+    });
+    assert.equal(setUp.status, 403);
+
+    const setDel = { status: 200 };
+    await deleteFunction({ params: { folder: 'sym', filename: 'evil' }, set: setDel });
+    assert.equal(setDel.status, 403);
+  } finally {
+    config.BASE_DIR = prevBaseDir;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(outsideFile, { force: true });
+  }
+});
+
+test('adapter.createByteLimitStream aborts chunked payloads and rejects invalid Content-Length with 400', async () => {
+  const http = require('node:http');
   const { Readable } = require('node:stream');
-  const { createByteLimitStream, PayloadTooLargeError } = require('../adapter');
+  const { createNodeAdapter, createByteLimitStream, PayloadTooLargeError } = require('../adapter');
+  const app = require('../app');
 
   const limiter = createByteLimitStream(16);
   const src = Readable.from([Buffer.from('1234567890'), Buffer.from('abcdefghij')]);
@@ -258,6 +488,47 @@ test('adapter.createByteLimitStream aborts chunked payloads exceeding limit with
     },
     (err) => err instanceof PayloadTooLargeError && err.status === 413
   );
+
+  const handler = createNodeAdapter(app);
+  for (const badLen of ['not-a-number', '-10', '12.5']) {
+    let statusCode = 0;
+    let bodyOut = '';
+    const fakeReq = Object.assign(Readable.from([]), {
+      method: 'POST',
+      url: '/demo/test',
+      headers: { host: '127.0.0.1', 'content-length': badLen },
+      socket: {},
+    });
+    const fakeRes = {
+      headersSent: false,
+      setHeader() {},
+      end(data) {
+        bodyOut = String(data || '');
+        this.headersSent = true;
+      },
+      set statusCode(v) { statusCode = v; },
+      get statusCode() { return statusCode; },
+    };
+    await handler(fakeReq, fakeRes);
+    assert.equal(statusCode, 400, `Content-Length "${badLen}" must return 400`);
+    assert.match(bodyOut, /Invalid Content-Length/);
+  }
+
+  const prevAdminKey = config.ADMIN_KEY;
+  config.ADMIN_KEY = 'adapter-test-admin-secret-1234';
+  const server = http.createServer(createNodeAdapter(app));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/demo/test.js`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'text/plain' },
+      body: 'x'.repeat(4096),
+    });
+    assert.equal(res.status, 403);
+  } finally {
+    await new Promise((r) => server.close(r));
+    config.ADMIN_KEY = prevAdminKey;
+  }
 });
 
 test('async execution returns 202 jobId and GET /jobs/:id reports running -> completed result', async () => {
@@ -295,7 +566,6 @@ test('async execution returns 202 jobId and GET /jobs/:id reports running -> com
     assert.equal(accepted.status, 'running');
     assert.ok(accepted.jobId);
 
-    // Poll until completed
     let polled;
     for (let i = 0; i < 30; i++) {
       const setJob = { status: 200 };
@@ -364,7 +634,7 @@ test('async execution records failed status and error when worker throws', async
   }
 });
 
-test('HTTP router + auth middleware enforce EXEC_KEY/ADMIN_KEY on /catalog, /jobs, and ?async=1', async () => {
+test('HTTP router + auth middleware enforce ADMIN_KEY on code/manage/GET /jobs and EXEC_KEY on /catalog, POST, GET /jobs/:id', async () => {
   const http = require('node:http');
   const { createNodeAdapter } = require('../adapter');
   const app = require('../app');
@@ -374,8 +644,8 @@ test('HTTP router + auth middleware enforce EXEC_KEY/ADMIN_KEY on /catalog, /job
   const prevAdminKey = config.ADMIN_KEY;
   const prevExecKey = config.EXEC_KEY;
   config.BASE_DIR = tmpDir;
-  config.ADMIN_KEY = 'http-admin-secret';
-  config.EXEC_KEY = 'http-exec-secret';
+  config.ADMIN_KEY = 'http-admin-secret-123456';
+  config.EXEC_KEY = 'http-exec-secret-123456';
 
   await fs.mkdir(path.join(tmpDir, 'httpdemo'), { recursive: true });
   await fs.writeFile(
@@ -422,21 +692,19 @@ test('HTTP router + auth middleware enforce EXEC_KEY/ADMIN_KEY on /catalog, /job
     });
 
   try {
-    // 1. Unauthenticated access to /catalog and /jobs rejected when EXEC_KEY is set
     const unauthCatalog = await requestJson('GET', '/catalog');
     assert.equal(unauthCatalog.status, 401);
     const unauthJobs = await requestJson('GET', '/jobs');
-    assert.equal(unauthJobs.status, 401);
+    assert.equal(unauthJobs.status, 403);
 
-    // 2. EXEC_KEY cannot hit /manage/list (403)
-    const execManage = await requestJson('GET', '/manage/list', {
-      headers: { Authorization: 'Bearer http-exec-secret' },
-    });
-    assert.equal(execManage.status, 403);
+    const execHeaders = { Authorization: 'Bearer http-exec-secret-123456' };
+    assert.equal((await requestJson('GET', '/manage/list', { headers: execHeaders })).status, 403);
+    assert.equal((await requestJson('GET', '/httpdemo/add.js', { headers: execHeaders })).status, 403);
+    assert.equal((await requestJson('DELETE', '/manage/httpdemo/add.js', { headers: execHeaders })).status, 403);
+    assert.equal((await requestJson('GET', '/jobs', { headers: execHeaders })).status, 403);
 
-    // 3. Valid EXEC_KEY can submit ?async=1 and poll GET /jobs/:id
     const execAsync = await requestJson('POST', '/httpdemo/add?async=1', {
-      headers: { Authorization: 'Bearer http-exec-secret' },
+      headers: execHeaders,
       body: { a: 19, b: 23 },
     });
     assert.equal(execAsync.status, 202);
@@ -446,7 +714,7 @@ test('HTTP router + auth middleware enforce EXEC_KEY/ADMIN_KEY on /catalog, /job
     let jobRes;
     for (let i = 0; i < 30; i++) {
       jobRes = await requestJson('GET', `/jobs/${execAsync.json.jobId}`, {
-        headers: { Authorization: 'Bearer http-exec-secret' },
+        headers: execHeaders,
       });
       if (jobRes.json && jobRes.json.status !== 'running') break;
       await new Promise((r) => setTimeout(r, 40));
@@ -455,12 +723,14 @@ test('HTTP router + auth middleware enforce EXEC_KEY/ADMIN_KEY on /catalog, /job
     assert.equal(jobRes.json.status, 'completed');
     assert.deepEqual(jobRes.json.result, { sum: 42 });
 
-    // 4. GET /jobs lists the completed job
-    const jobsList = await requestJson('GET', '/jobs', {
-      headers: { Authorization: 'Bearer http-exec-secret' },
-    });
+    const adminHeaders = { Authorization: 'Bearer http-admin-secret-123456' };
+    const jobsList = await requestJson('GET', '/jobs', { headers: adminHeaders });
     assert.equal(jobsList.status, 200);
     assert.ok(jobsList.json.jobs.some((j) => j.id === execAsync.json.jobId));
+
+    const srcDownload = await requestJson('GET', '/httpdemo/add.js', { headers: adminHeaders });
+    assert.equal(srcDownload.status, 200);
+    assert.match(srcDownload.raw, /exports\.main/);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     config.BASE_DIR = prevBaseDir;
@@ -470,7 +740,7 @@ test('HTTP router + auth middleware enforce EXEC_KEY/ADMIN_KEY on /catalog, /job
   }
 });
 
-test('async execution rejects with 429 when pool saturated and jobStore preserves running jobs on prune', async () => {
+test('async pool is isolated from sync execute pool, and jobStore enforces truncation, idempotency, and running-job preservation', async () => {
   const jobStore = require('../utils/jobStore');
 
   const prevMaxJobs = config.MAX_JOBS;
@@ -479,10 +749,26 @@ test('async execution rejects with 429 when pool saturated and jobStore preserve
     const jRunning = jobStore.createJob({ folder: 'p', name: 'long' });
     const jDone1 = jobStore.createJob({ folder: 'p', name: 'fast1' });
     jobStore.completeJob(jDone1.id, { ok: 1 });
-    // Creating a third job should evict finished jDone1, NOT running jRunning
+
+    jobStore.failJob(jDone1.id, new Error('late error'));
+    assert.equal(jobStore.getJob(jDone1.id).status, 'completed');
+    assert.equal(jobStore.getJob(jDone1.id).error, null);
+
     const jRunning2 = jobStore.createJob({ folder: 'p', name: 'long2' });
     assert.ok(jobStore.getJob(jRunning.id), 'active running job should not be evicted before finished jobs');
     assert.equal(jobStore.getJob(jDone1.id), null, 'finished job should be evicted first');
+
+    const jRunning3 = jobStore.createJob({ folder: 'p', name: 'long3' });
+    assert.ok(jobStore.getJob(jRunning.id), 'running job must never be evicted');
+    assert.ok(jobStore.getJob(jRunning2.id), 'running job2 must never be evicted');
+
+    const huge = { payload: 'A'.repeat(600 * 1024) };
+    jobStore.completeJob(jRunning3.id, huge);
+    const saved = jobStore.getJob(jRunning3.id);
+    assert.equal(saved.result.truncated, true);
+    assert.equal(saved.result.maxBytes, jobStore.MAX_JOB_RESULT_BYTES);
+    assert.ok(saved.result.originalBytes > jobStore.MAX_JOB_RESULT_BYTES);
+
     jobStore.completeJob(jRunning.id, { done: true });
     jobStore.completeJob(jRunning2.id, { done: true });
   } finally {
@@ -492,14 +778,16 @@ test('async execution rejects with 429 when pool saturated and jobStore preserve
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elyfn-async-429-'));
   const prevBaseDir = config.BASE_DIR;
   const prevConc = config.MAX_CONCURRENCY;
+  const prevAsyncConc = config.MAX_ASYNC_CONCURRENCY;
   config.BASE_DIR = tmpDir;
-  config.MAX_CONCURRENCY = 1;
+  config.MAX_CONCURRENCY = 2;
+  config.MAX_ASYNC_CONCURRENCY = 1;
 
   try {
     await fs.mkdir(path.join(tmpDir, 'sat'), { recursive: true });
     await fs.writeFile(
       path.join(tmpDir, 'sat', 'hold.js'),
-      'exports.main = async () => { await new Promise((r) => setTimeout(r, 250)); return { ok: true }; };',
+      'exports.main = async (inObj) => { await new Promise((r) => setTimeout(r, inObj && inObj.fast ? 10 : 250)); return { ok: true }; };',
       'utf-8'
     );
 
@@ -512,15 +800,73 @@ test('async execution rejects with 429 when pool saturated and jobStore preserve
     await executeHandler({ params: { folder: 'sat', filename: 'hold' }, body: {}, query: { async: '1' }, set: set2 });
     assert.equal(set2.status, 429);
 
+    const setSync = { status: 200 };
+    const syncRes = await executeHandler({ params: { folder: 'sat', filename: 'hold' }, body: { fast: true }, set: setSync });
+    assert.equal(setSync.status, 200);
+    assert.deepEqual(syncRes, { ok: true });
+
     await runInWorker.waitForWorkers(2000);
   } finally {
     config.BASE_DIR = prevBaseDir;
     config.MAX_CONCURRENCY = prevConc;
+    config.MAX_ASYNC_CONCURRENCY = prevAsyncConc;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('developer UI /manage/ and /admin/ serve HTML shell without exposing secrets, while /manage/list still enforces 403 and buildWorkerEnv keeps CLI paths', async () => {
+test('workerExecutor falls back to util.inspect on DataCloneError and returns 404 for deleted file', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elyfn-worker-'));
+  try {
+    const fnPath = path.join(tmpDir, 'uncloneable.js');
+    await fs.writeFile(
+      fnPath,
+      'exports.main = () => ({ fn: () => 42, sym: Symbol("x") });',
+      'utf-8'
+    );
+    const { result } = await runInWorker(fnPath, 'execute', {});
+    assert.equal(typeof result, 'string');
+    assert.match(result, /Function: fn/);
+
+    const missingPath = path.join(tmpDir, 'deleted.js');
+    await assert.rejects(
+      () => runInWorker(missingPath, 'execute', {}),
+      (err) => err && err.status === 404
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cleanupTmpFiles only removes regular .tmp-* files matching instance prefix or maxAgeMs', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elyfn-clean-'));
+  try {
+    const sub = path.join(tmpDir, 'demo');
+    await fs.mkdir(sub, { recursive: true });
+    const ownFile = path.join(sub, `${INSTANCE_TMP_PREFIX}a.js`);
+    const freshForeign = path.join(sub, '.tmp-p999999-fresh.js');
+    const oldForeign = path.join(sub, '.tmp-p999999-old.js');
+    const tmpSubdir = path.join(sub, '.tmp-dir');
+
+    await fs.writeFile(ownFile, 'x', 'utf-8');
+    await fs.writeFile(freshForeign, 'x', 'utf-8');
+    await fs.writeFile(oldForeign, 'x', 'utf-8');
+    await fs.mkdir(tmpSubdir);
+    const oldDate = new Date(Date.now() - 10 * 60 * 1000);
+    await fs.utimes(oldForeign, oldDate, oldDate);
+
+    await cleanupTmpFiles(tmpDir, { maxAgeMs: 60 * 1000 });
+
+    const remaining = await fs.readdir(sub);
+    assert.equal(remaining.includes(path.basename(ownFile)), false, 'own instance tmp file must be removed');
+    assert.equal(remaining.includes(path.basename(oldForeign)), false, 'aged foreign tmp file must be removed');
+    assert.equal(remaining.includes(path.basename(freshForeign)), true, 'fresh foreign tmp file must be preserved');
+    assert.equal(remaining.includes('.tmp-dir'), true, 'non-file directories must not be unlinked');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('developer UI /manage/ serves security headers, avoids sessionStorage, encodes URLs, and gh_cli template enforces subcommand whitelist', async () => {
   const clean = runInWorker.buildWorkerEnv({
     PATH: '/usr/bin',
     AGY_PATH: '/usr/bin/agy',
@@ -539,7 +885,7 @@ test('developer UI /manage/ and /admin/ serve HTML shell without exposing secret
   const { createNodeAdapter } = require('../adapter');
   const app = require('../app');
   const prevAdminKey = config.ADMIN_KEY;
-  config.ADMIN_KEY = 'ui-admin-secret';
+  config.ADMIN_KEY = 'ui-admin-secret-123456';
   const srv = createServer(createNodeAdapter(app));
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${srv.address().port}`;
@@ -547,13 +893,21 @@ test('developer UI /manage/ and /admin/ serve HTML shell without exposing secret
     const manageRes = await fetch(`${baseUrl}/manage/`);
     assert.equal(manageRes.status, 200);
     assert.equal(manageRes.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.equal(manageRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(manageRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(manageRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(manageRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
     const html = await manageRes.text();
     assert.match(html, /elyfn/);
     assert.match(html, /windowsVerbatimArguments/);
-    assert.equal(html.includes('ui-admin-secret'), false);
+    assert.match(html, /encodeURIComponent\(/);
+    assert.equal(html.includes('sessionStorage'), false, 'manageUi must not persist adminKey in sessionStorage');
+    assert.equal(html.includes('ui-admin-secret-123456'), false);
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, 'inline script block must exist');
     new Function(scriptMatch[1]);
+
     const { STARTER_TEMPLATES } = require('../handlers/manageUi');
     for (const [k, tpl] of Object.entries(STARTER_TEMPLATES)) {
       if (tpl.file.endsWith('.js')) {
@@ -561,6 +915,17 @@ test('developer UI /manage/ and /admin/ serve HTML shell without exposing secret
       }
       assert.ok(k && tpl.folder && tpl.code);
     }
+
+    const ghExports = {};
+    const ghModule = { exports: ghExports };
+    new Function('require', 'exports', 'module', 'process', STARTER_TEMPLATES.gh.code)(require, ghExports, ghModule, process);
+    const rejArgs = await ghExports.main({ args: ['api', '/user'], run: true });
+    assert.equal(rejArgs.ok, false);
+    const rejCmd = await ghExports.main({ command: 'evil-cmd', run: true });
+    assert.equal(rejCmd.ok, false);
+    const okPreview = await ghExports.main({ command: 'auth-status', run: false });
+    assert.equal(okPreview.ok, true);
+    assert.deepEqual(okPreview.args, ['auth', 'status']);
 
     const adminRes = await fetch(`${baseUrl}/admin`);
     assert.equal(adminRes.status, 200);

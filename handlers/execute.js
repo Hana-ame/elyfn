@@ -1,8 +1,7 @@
 // handlers/execute.js
-const fs = require('fs').promises;
 const path = require('path');
 const config = require('../config');
-const { isValidFolder, isValidFuncName, getBaseName } = require('../utils/validator');
+const { isValidFolder, isValidFuncName, getBaseName, assertNoSymlinkWithinBase } = require('../utils/validator');
 const runInWorker = require('../utils/runInWorker');
 const { createJob, completeJob, failJob } = require('../utils/jobStore');
 
@@ -24,18 +23,20 @@ module.exports = async ({ params, body, query, request, set }) => {
   }
 
   const baseName = getBaseName(filename);
-  const filePath = path.join(config.BASE_DIR, folder, `${baseName}.js`);
+  const folderDir = path.join(config.BASE_DIR, folder);
+  const filePath = path.join(folderDir, `${baseName}.js`);
 
   try {
-    await fs.access(filePath);
+    await assertNoSymlinkWithinBase(config.BASE_DIR, folderDir);
+    const { realPath } = await assertNoSymlinkWithinBase(config.BASE_DIR, filePath, { requireFile: true });
 
     if (isAsyncRequested(request, query)) {
-      if (!runInWorker.hasWorkerSlot('execute')) {
+      if (!runInWorker.hasWorkerSlot('asyncExecute')) {
         set.status = 429;
-        return { error: `Too Many Requests: execute concurrency limit (${config.MAX_CONCURRENCY || 8}) reached` };
+        return { error: `Too Many Requests: asyncExecute concurrency limit (${config.MAX_ASYNC_CONCURRENCY || 4}) reached` };
       }
       const job = createJob({ folder, name: baseName });
-      runInWorker(filePath, 'execute', body, { timeoutMs: config.ASYNC_TIMEOUT_MS })
+      runInWorker(realPath, 'asyncExecute', body, { timeoutMs: config.ASYNC_TIMEOUT_MS })
         .then(({ result }) => {
           const normalized = typeof result === 'object' && result !== null ? result : { result };
           completeJob(job.id, normalized);
@@ -53,7 +54,7 @@ module.exports = async ({ params, body, query, request, set }) => {
       };
     }
 
-    const { result } = await runInWorker(filePath, 'execute', body);
+    const { result } = await runInWorker(realPath, 'execute', body);
 
     if (typeof result === 'object' && result !== null) {
       return result;
