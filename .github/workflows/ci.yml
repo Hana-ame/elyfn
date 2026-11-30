@@ -52,7 +52,7 @@ jobs:
           set -uo pipefail
           docker run -d --name elyfn-ci \
             -p 127.0.0.1:3000:3000 \
-            -e ELYFN_ADMIN_KEY=ci-admin-key \
+            -e ELYFN_ADMIN_KEY=ci-elyfn-admin-secret-1234 \
             elyfn:ci
           trap 'docker rm -f elyfn-ci >/dev/null 2>&1 || true' EXIT
 
