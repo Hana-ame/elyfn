@@ -52,6 +52,7 @@ jobs:
           set -uo pipefail
           docker run -d --name elyfn-ci \
             -p 127.0.0.1:3000:3000 \
+            -e ELYFN_HOST=0.0.0.0 \
             -e ELYFN_ADMIN_KEY=ci-elyfn-admin-secret-1234 \
             elyfn:ci
           trap 'docker rm -f elyfn-ci >/dev/null 2>&1 || true' EXIT
@@ -93,7 +94,7 @@ jobs:
           expect "catalog empty" '"success":true' "$(curl -sS http://127.0.0.1:3000/catalog)"
 
           expect "upload square.js" '"success":true' "$(curl -sS -X PUT \
-            -H "Authorization: Bearer ci-admin-key" \
+            -H "Authorization: Bearer ci-elyfn-admin-secret-1234" \
             -F "file=@examples/square.js;filename=square.js" \
             http://127.0.0.1:3000/ci/square.js)"
 
@@ -104,7 +105,7 @@ jobs:
             http://127.0.0.1:3000/ci/square)"
 
           expect "delete square.js" '"success":true' "$(curl -sS -X DELETE \
-            -H "Authorization: Bearer ci-admin-key" \
+            -H "Authorization: Bearer ci-elyfn-admin-secret-1234" \
             http://127.0.0.1:3000/manage/ci/square)"
 
   # 安全变异校验：elyfn 执行任意用户代码，鉴权是唯一边界。
