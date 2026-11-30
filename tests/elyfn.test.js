@@ -519,10 +519,15 @@ test('adapter.createByteLimitStream aborts chunked payloads and rejects invalid 
   const server = http.createServer(createNodeAdapter(app));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
+    // A valid multipart upload WITHOUT the admin key must be rejected by the
+    // auth middleware with 403. Use a well-formed multipart body so the route's
+    // `t.Object({ file: t.File() })` schema does not fail with 422 first — that
+    // would test body validation, not authorisation.
+    const form = new FormData();
+    form.append('file', new Blob([Buffer.from('x'.repeat(4096))], { type: 'text/plain' }), 'test.js');
     const res = await fetch(`http://127.0.0.1:${server.address().port}/demo/test.js`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'text/plain' },
-      body: 'x'.repeat(4096),
+      body: form,
     });
     assert.equal(res.status, 403);
   } finally {
